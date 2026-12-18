@@ -1,0 +1,103 @@
+name: Build NOVA OS image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Unpack project archive when needed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f scripts/build.sh ]]; then
+            archive="$(find . -maxdepth 1 -type f -name '*.zip' -print | sort -V | tail -n 1)"
+            [[ -n "$archive" ]] || {
+              echo "Project files and project ZIP archive were not found." >&2
+              exit 1
+            }
+            mkdir -p "$RUNNER_TEMP/project"
+            unzip -q "$archive" -d "$RUNNER_TEMP/project"
+            project_build_script="$(find "$RUNNER_TEMP/project" -type f -path '*/scripts/build.sh' -print -quit)"
+            [[ -n "$project_build_script" ]] || {
+              echo "The ZIP does not contain scripts/build.sh." >&2
+              exit 1
+            }
+            project_root="${project_build_script%/scripts/build.sh}"
+            rsync -a "$project_root/" ./
+          fi
+
+      - name: Free disk space on the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git bc cpio rsync unzip wget file perl python3 \
+            libncurses-dev libssl-dev flex bison libelf-dev dosfstools mtools \
+            e2fsprogs ca-certificates xz-utils xorriso
+
+      - name: Get Buildroot 2025.02.1
+        run: git clone --depth 1 --branch 2025.02.1 https://github.com/buildroot/buildroot.git "$RUNNER_TEMP/buildroot"
+
+      - name: Restore Buildroot download and compiler caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/buildroot/dl
+            ~/.buildroot-ccache
+          key: buildroot-${{ runner.os }}-${{ hashFiles('configs/nova_x86_64_defconfig', 'package/**') }}
+          restore-keys: |
+            buildroot-${{ runner.os }}-
+
+      - name: Restore executable bits
+        run: |
+          chmod +x scripts/*.sh board/nova/*.sh compat/*/*.sh
+          chmod +x board/nova/nova-initramfs-init
+          chmod +x board/nova/rootfs-overlay/usr/bin/* board/nova/rootfs-overlay/usr/lib/nova/*
+
+      - name: Build the image
+        env:
+          BR_DIR: ${{ runner.temp }}/buildroot
+          NOVA_VARIANT: full
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          ./scripts/build.sh x86_64 2>&1 | tee build.log
+
+      - name: Verify expected image files
+        if: success()
+        run: |
+          test -s output/x86_64/images/nova-os-x86_64.iso
+          test -s output/x86_64/images/disk.img
+
+      - name: Upload the ISO
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nova-os-x86_64-iso
+          path: output/x86_64/images/nova-os-x86_64.iso
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
+          if-no-files-found: ignore
